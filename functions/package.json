@@ -1,0 +1,16 @@
+{
+    "name": "studymate-reminder-worker",
+    "version": "1.0.0",
+    "private": true,
+    "main": "check-reminders.js",
+    "type": "commonjs",
+    "scripts": {
+        "check": "node check-reminders.js"
+    },
+    "engines": {
+        "node": "22"
+    },
+    "dependencies": {
+        "firebase-admin": "^13.0.0"
+    }
+}
