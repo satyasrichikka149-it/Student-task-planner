@@ -9,3 +9,12 @@ functions/serviceAccountKey.json
 
 .env
 functions/serviceAccountKey.json
+
+
+# Environment variables and private credentials
+.env
+.env.*
+!.env.example
+
+# Firebase service account
+functions/serviceAccountKey.json
