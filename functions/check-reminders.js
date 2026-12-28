@@ -1,382 +1,781 @@
 
-const { initializeApp, cert, getApps } = require("firebase-admin/app");
-const { getFirestore, Timestamp } = require("firebase-admin/firestore");
+const path = require("path");
+const fs = require("fs");
+
+// --------------------------------------------------
+// LOAD ENVIRONMENT VARIABLES
+// --------------------------------------------------
+
+require("dotenv").config({
+    path: path.join(__dirname, "..", ".env"),
+    override: true,
+});
+
+const {
+    initializeApp,
+    cert,
+    getApps,
+} = require("firebase-admin/app");
+
+const {
+    getFirestore,
+    Timestamp,
+} = require("firebase-admin/firestore");
+
 const { getAuth } = require("firebase-admin/auth");
 
+const PROCESSING_LEASE_MS = 10 * 60 * 1000;
+const MAX_EMAIL_RETRIES = 3;
+
 // --------------------------------------------------
-// 1. FIREBASE INITIALIZATION
+// FIREBASE INITIALIZATION
 // --------------------------------------------------
 
-if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
-    throw new Error("FIREBASE_SERVICE_ACCOUNT is missing.");
-}
+function initializeFirebase() {
+    if (getApps().length > 0) {
+        return {
+            db: getFirestore(),
+            auth: getAuth(),
+        };
+    }
 
-const serviceAccount = JSON.parse(
-    process.env.FIREBASE_SERVICE_ACCOUNT
-);
+    let serviceAccount;
 
-if (!getApps().length) {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+        serviceAccount = JSON.parse(
+            process.env.FIREBASE_SERVICE_ACCOUNT
+        );
+    } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+        const keyPath = path.resolve(
+            __dirname,
+            "..",
+            process.env.GOOGLE_APPLICATION_CREDENTIALS
+        );
+
+        if (!fs.existsSync(keyPath)) {
+            throw new Error(
+                `Firebase service account file not found: ${keyPath}`
+            );
+        }
+
+        serviceAccount = JSON.parse(
+            fs.readFileSync(keyPath, "utf8")
+        );
+    } else {
+        throw new Error(
+            "Firebase credentials missing. Configure FIREBASE_SERVICE_ACCOUNT or GOOGLE_APPLICATION_CREDENTIALS."
+        );
+    }
+
     initializeApp({
         credential: cert(serviceAccount),
         projectId: serviceAccount.project_id,
     });
+
+    console.log("Firebase Admin initialized successfully.");
+
+    return {
+        db: getFirestore(),
+        auth: getAuth(),
+    };
 }
 
-const db = getFirestore();
-const auth = getAuth();
-
 // --------------------------------------------------
-// 2. HTML ESCAPE FUNCTION
+// HELPERS
 // --------------------------------------------------
 
-function escapeHtml(value = "") {
-    return String(value).replace(/[&<>"']/g, (char) => ({
+function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, character => ({
         "&": "&amp;",
         "<": "&lt;",
         ">": "&gt;",
         '"': "&quot;",
         "'": "&#39;",
-    })[char]);
+    })[character]);
+}
+
+function normalizeEmail(email) {
+    return String(email || "").trim().toLowerCase();
+}
+
+function getTaskDate(task, field) {
+    if (field === "startDate") {
+        return task.startDate || task.dueDate || "Not specified";
+    }
+
+    return task.endDate || task.dueDate || "Not specified";
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 // --------------------------------------------------
-// 3. RESEND EMAIL FUNCTION
+// SEND EMAIL USING SENDLIBERTY
 // --------------------------------------------------
 
 async function sendEmail({
     to,
     title,
     subject,
-    dueDate,
+    startDate,
+    endDate,
+    startTime,
     endTime,
+    priority,
+    emailType,
 }) {
-    const apiKey = process.env.RESEND_API_KEY;
-    const senderName = process.env.RESEND_SENDER_NAME;
-    const senderEmail = process.env.RESEND_SENDER_EMAIL;
+    const apiKey = process.env.SL_API_KEY;
+    const sender = process.env.SL_FROM;
 
-    const response = await fetch(
-        "https://api.resend.com/emails",
-        {
-            method: "POST",
-
-            headers: {
-                Authorization: `Bearer ${apiKey}`,
-                "Content-Type": "application/json",
-            },
-
-            body: JSON.stringify({
-                from: `${senderName} <${senderEmail}>`,
-                to: [to],
-
-                subject: `StudyMate Reminder: ${title}`,
-
-                html: `
-                    <div style="
-                        font-family: Arial, sans-serif;
-                        padding: 24px;
-                        color: #333;
-                        max-width: 600px;
-                        margin: auto;
-                    ">
-
-                        <h2 style="color: #2563eb;">
-                            StudyMate Task Reminder
-                        </h2>
-
-                        <p>
-                            Your task is scheduled to end
-                            in approximately one hour.
-                        </p>
-
-                        <div style="
-                            background: #f3f4f6;
-                            padding: 18px;
-                            border-radius: 10px;
-                        ">
-
-                            <h3>${escapeHtml(title)}</h3>
-
-                            <p>
-                                <b>Subject:</b>
-                                ${escapeHtml(subject || "General")}
-                            </p>
-
-                            <p>
-                                <b>Date:</b>
-                                ${escapeHtml(dueDate || "")}
-                            </p>
-
-                            <p>
-                                <b>End time:</b>
-                                ${escapeHtml(endTime || "")}
-                            </p>
-
-                        </div>
-
-                        <p>
-                            Please complete your task and
-                            update its status in StudyMate.
-                        </p>
-
-                        <p style="color: #777;">
-                            Stay organized. Stay productive.
-                        </p>
-
-                        <p>
-                            <b>Team StudyMate</b>
-                        </p>
-
-                    </div>
-                `,
-            }),
-        }
-    );
-
-    const result = await response.json();
-
-    if (!response.ok) {
+    if (!apiKey || !sender) {
         throw new Error(
-            `Resend API error ${response.status}: ${JSON.stringify(result)}`
+            "Missing environment variables: SL_API_KEY or SL_FROM"
         );
     }
 
-    console.log("Resend email ID:", result.id);
+    if (!to) {
+        throw new Error("Email recipient is missing.");
+    }
 
-    return result;
+    const isConfirmation = emailType === "confirmation";
+
+    const safeTitle = escapeHtml(title);
+    const safeSubject = escapeHtml(subject || "General");
+    const safeStartDate = escapeHtml(startDate);
+    const safeEndDate = escapeHtml(endDate);
+    const safeStartTime = escapeHtml(startTime || "Not specified");
+    const safeEndTime = escapeHtml(endTime || "Not specified");
+    const safePriority = escapeHtml(priority || "Medium");
+
+    const heading = isConfirmation
+        ? "Task Created Successfully!"
+        : "Task Deadline Reminder";
+
+    const message = isConfirmation
+        ? "Your task has been successfully added to your StudyMate planner."
+        : "This is a reminder that your task is approaching its scheduled deadline.";
+
+    const closing = isConfirmation
+        ? "Stay organised and keep making progress!"
+        : "Please complete your task before its scheduled deadline.";
+
+    const emailSubject = isConfirmation
+        ? "StudyMate - Task Created Successfully"
+        : "StudyMate - Task Deadline Reminder";
+
+    const html = `
+        <!DOCTYPE html>
+        <html>
+        <body style="
+            font-family: Arial, sans-serif;
+            background: #f8fafc;
+            padding: 25px;
+        ">
+            <div style="
+                max-width: 600px;
+                margin: auto;
+                padding: 25px;
+                background: #ffffff;
+                border-radius: 12px;
+            ">
+                <h2 style="color: #08847c;">
+                    StudyMate
+                </h2>
+
+                <h3>${heading}</h3>
+
+                <p>Hello,</p>
+
+                <p>${message}</p>
+
+                <div style="
+                    background: #f1f5f9;
+                    padding: 18px;
+                    border-radius: 8px;
+                    margin: 20px 0;
+                ">
+                    <h3>${safeTitle}</h3>
+
+                    <p><strong>Subject:</strong> ${safeSubject}</p>
+                    <p><strong>Start Date:</strong> ${safeStartDate}</p>
+                    <p><strong>Start Time:</strong> ${safeStartTime}</p>
+                    <p><strong>End Date:</strong> ${safeEndDate}</p>
+                    <p><strong>End Time:</strong> ${safeEndTime}</p>
+                    <p><strong>Priority:</strong> ${safePriority}</p>
+                </div>
+
+                <p>${closing}</p>
+
+                <p>
+                    Best regards,<br/>
+                    <strong>StudyMate Team</strong>
+                </p>
+            </div>
+        </body>
+        </html>
+    `;
+
+    const plainText = `
+StudyMate
+
+${heading}
+
+Hello,
+
+${message}
+
+Task: ${title}
+Subject: ${subject || "General"}
+Start Date: ${startDate}
+Start Time: ${startTime || "Not specified"}
+End Date: ${endDate}
+End Time: ${endTime || "Not specified"}
+Priority: ${priority || "Medium"}
+
+${closing}
+
+Best regards,
+StudyMate Team
+    `.trim();
+
+    // SendLiberty allows one personal Gmail send per second.
+    // Retry rate-limited requests using Retry-After.
+    for (let attempt = 1; attempt <= MAX_EMAIL_RETRIES; attempt++) {
+        const response = await fetch(
+            "https://sendliberty.com/api/send",
+            {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${apiKey}`,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    from: process.env.SL_FROM,
+                    to,
+                    subject: emailSubject,
+                    html,
+                    text: plainText,
+                }),
+            }
+        );
+
+        const responseText = await response.text();
+
+        let result;
+
+        try {
+            result = responseText
+                ? JSON.parse(responseText)
+                : {};
+        } catch {
+            result = { message: responseText };
+        }
+
+        if (response.ok) {
+            console.log(
+                `${emailType} email accepted by SendLiberty for ${to}.`
+            );
+
+            return result;
+        }
+
+        if (response.status === 429 && attempt < MAX_EMAIL_RETRIES) {
+            const retryAfter = Number(
+                response.headers.get("Retry-After")
+            );
+
+            const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
+                ? retryAfter * 1000
+                : 2000 * attempt;
+
+            console.log(
+                `SendLiberty rate limit reached. Retrying in ${waitMs} ms.`
+            );
+
+            await sleep(waitMs);
+            continue;
+        }
+
+        throw new Error(
+            `SendLiberty error (${response.status}): ${result.message || responseText
+            }`
+        );
+    }
+
+    throw new Error(
+        `SendLiberty email failed after ${MAX_EMAIL_RETRIES} attempts.`
+    );
 }
 
 // --------------------------------------------------
-// 4. PROCESS INDIVIDUAL TASK
+// CLAIM NOTIFICATION TRANSACTIONALLY
 // --------------------------------------------------
 
-async function processTask(taskDoc) {
-    const taskRef = taskDoc.ref;
+async function claimNotification(taskRef, db, emailType) {
+    const processingField = emailType === "confirmation"
+        ? "creationEmailProcessingAt"
+        : "reminderProcessingAt";
 
-    let task;
+    const statusField = emailType === "confirmation"
+        ? "creationEmailStatus"
+        : "reminderStatus";
 
-    const now = Date.now();
+    const now = Timestamp.now();
 
-    // Atomically claim the reminder.
-    const claimed = await db.runTransaction(
-        async (transaction) => {
+    return db.runTransaction(async transaction => {
+        const snapshot = await transaction.get(taskRef);
 
-            const fresh = await transaction.get(taskRef);
+        if (!snapshot.exists) {
+            return false;
+        }
 
-            if (!fresh.exists) {
+        const task = snapshot.data();
+
+        if (
+            emailType === "reminder" &&
+            task.completed === true
+        ) {
+            return false;
+        }
+
+        if (
+            emailType === "reminder" &&
+            task.reminderSent === true
+        ) {
+            return false;
+        }
+
+        if (
+            emailType === "confirmation" &&
+            !["pending", "failed"].includes(
+                task.creationEmailStatus
+            )
+        ) {
+            return false;
+        }
+
+        if (emailType === "reminder") {
+            if (!task.reminderAt) {
                 return false;
             }
 
-            const data = fresh.data();
+            const reminderDate = task.reminderAt.toDate();
 
-            // Check task eligibility.
-            if (
-                data.completed === true ||
-                data.reminderSent === true ||
-                !data.emailTo ||
-                !data.userId ||
-                !data.reminderAt
-            ) {
+            if (reminderDate.getTime() > Date.now()) {
                 return false;
             }
+        }
 
-            // Convert reminder time.
-            const reminderMs =
-                typeof data.reminderAt.toMillis === "function"
-                    ? data.reminderAt.toMillis()
-                    : new Date(data.reminderAt).getTime();
+        const processingAt = task[processingField];
 
-            if (
-                !Number.isFinite(reminderMs) ||
-                reminderMs > now
-            ) {
+        if (processingAt) {
+            const processingAge =
+                Date.now() - processingAt.toDate().getTime();
+
+            if (processingAge < PROCESSING_LEASE_MS) {
                 return false;
             }
+        }
 
-            // Prevent concurrent duplicate attempts.
-            const previousClaim =
-                data.reminderClaimedAt?.toMillis?.() || 0;
+        transaction.update(taskRef, {
+            [processingField]: now,
+            [statusField]: "processing",
+        });
 
-            if (
-                data.reminderStatus === "sending" &&
-                now - previousClaim < 10 * 60 * 1000
-            ) {
-                return false;
+        return true;
+    });
+}
+
+// --------------------------------------------------
+// PROCESS EMAIL RECIPIENTS
+// --------------------------------------------------
+
+async function deliverToRecipients(
+    taskRef,
+    task,
+    auth,
+    emailType
+) {
+    const isConfirmation = emailType === "confirmation";
+
+    const ownerFlag = isConfirmation
+        ? "creationOwnerEmailSent"
+        : "reminderOwnerEmailSent";
+
+    const recipientFlag = isConfirmation
+        ? "creationRecipientEmailSent"
+        : "reminderRecipientEmailSent";
+
+    const statusField = isConfirmation
+        ? "creationEmailStatus"
+        : "reminderStatus";
+
+    const processingField = isConfirmation
+        ? "creationEmailProcessingAt"
+        : "reminderProcessingAt";
+
+    const errorField = isConfirmation
+        ? "creationEmailError"
+        : "reminderError";
+
+    if (!task.title) {
+        throw new Error("Task title is missing.");
+    }
+
+    // --------------------------------------------------
+    // GET OWNER EMAIL FROM FIREBASE AUTH
+    // --------------------------------------------------
+
+    let ownerEmail = "";
+
+    if (task.userId) {
+        try {
+            const owner = await auth.getUser(task.userId);
+            ownerEmail = normalizeEmail(owner.email);
+        } catch (error) {
+            if (error.code === "auth/user-not-found") {
+                console.warn(
+                    `Owner account not found for task ${taskRef.id}.`
+                );
+            } else {
+                throw error;
             }
+        }
+    }
 
-            transaction.update(taskRef, {
-                reminderStatus: "sending",
-                reminderClaimedAt: Timestamp.fromMillis(now),
-                reminderError: "",
+    // Recipient email is independent of the owner email.
+    const recipientEmail = normalizeEmail(task.emailTo);
+
+    if (!ownerEmail && !recipientEmail) {
+        throw new Error(
+            "No valid owner or reminder recipient email found."
+        );
+    }
+
+    // Get latest task state.
+    const latestSnapshot = await taskRef.get();
+
+    if (!latestSnapshot.exists) {
+        throw new Error("Task no longer exists.");
+    }
+
+    const latestTask = latestSnapshot.data();
+
+    if (
+        !isConfirmation &&
+        (
+            latestTask.completed === true ||
+            latestTask.reminderSent === true
+        )
+    ) {
+        await taskRef.update({
+            [processingField]: null,
+            [statusField]: "skipped",
+        });
+
+        console.log(
+            "Reminder skipped because task is completed or already sent."
+        );
+
+        return;
+    }
+
+    const currentOwnerSent = !!latestTask[ownerFlag];
+    const currentRecipientSent = !!latestTask[recipientFlag];
+
+    const commonEmailData = {
+        title: latestTask.title,
+        subject: latestTask.subject,
+        startDate: getTaskDate(latestTask, "startDate"),
+        endDate: getTaskDate(latestTask, "endDate"),
+        startTime: latestTask.startTime,
+        endTime: latestTask.endTime,
+        priority: latestTask.priority,
+        emailType,
+    };
+
+    // --------------------------------------------------
+    // SAME EMAIL ADDRESS: SEND ONLY ONCE
+    // --------------------------------------------------
+
+    if (
+        ownerEmail &&
+        recipientEmail &&
+        ownerEmail === recipientEmail
+    ) {
+        if (!currentOwnerSent || !currentRecipientSent) {
+            await sendEmail({
+                ...commonEmailData,
+                to: ownerEmail,
             });
 
-            task = data;
-
-            return true;
+            await taskRef.update({
+                [ownerFlag]: true,
+                [recipientFlag]: true,
+            });
         }
+    } else {
+        // --------------------------------------------------
+        // SEND TO OWNER
+        // --------------------------------------------------
+
+        if (ownerEmail && !currentOwnerSent) {
+            await sendEmail({
+                ...commonEmailData,
+                to: ownerEmail,
+            });
+
+            await taskRef.update({
+                [ownerFlag]: true,
+            });
+        }
+
+        // --------------------------------------------------
+        // SEND TO RECIPIENT
+        // --------------------------------------------------
+
+        if (recipientEmail && !currentRecipientSent) {
+            await sendEmail({
+                ...commonEmailData,
+                to: recipientEmail,
+            });
+
+            await taskRef.update({
+                [recipientFlag]: true,
+            });
+        }
+    }
+
+    // --------------------------------------------------
+    // FINAL DELIVERY STATUS
+    // --------------------------------------------------
+
+    const finalSnapshot = await taskRef.get();
+    const finalTask = finalSnapshot.data() || {};
+
+    await taskRef.update({
+        [ownerFlag]: ownerEmail
+            ? !!finalTask[ownerFlag]
+            : true,
+
+        [recipientFlag]: recipientEmail
+            ? !!finalTask[recipientFlag]
+            : true,
+
+        [statusField]: "sent",
+        [processingField]: null,
+        [errorField]: null,
+
+        ...(isConfirmation
+            ? {
+                creationEmailSentAt: Timestamp.now(),
+            }
+            : {
+                reminderSent: true,
+                reminderSentAt: Timestamp.now(),
+            }),
+    });
+
+    console.log(
+        `${emailType} notification completed for task: ${latestTask.title}`
+    );
+}
+
+// --------------------------------------------------
+// PROCESS A NOTIFICATION
+// --------------------------------------------------
+
+async function processNotification(
+    taskDoc,
+    db,
+    auth,
+    emailType
+) {
+    const taskRef = taskDoc.ref;
+
+    const claimed = await claimNotification(
+        taskRef,
+        db,
+        emailType
     );
 
-    if (!claimed || !task) {
+    if (!claimed) {
+        console.log(
+            `Skipping ${emailType}: ${taskDoc.id}`
+        );
+
         return;
     }
 
     try {
+        const snapshot = await taskRef.get();
 
-        // ------------------------------------------
-        // Verify Firebase user's email
-        // ------------------------------------------
-
-        const userRecord = await auth.getUser(task.userId);
-
-        const accountEmail = userRecord.email;
-
-        if (
-            !accountEmail ||
-            accountEmail.toLowerCase() !==
-            String(task.emailTo).trim().toLowerCase()
-        ) {
-
-            await taskRef.update({
-                reminderStatus: "skipped",
-                reminderError:
-                    "Task email does not match the account email.",
-            });
-
-            console.log(
-                `Reminder skipped: email mismatch for ${taskDoc.id}`
-            );
-
+        if (!snapshot.exists) {
             return;
         }
 
-        // ------------------------------------------
-        // Check completion before sending
-        // ------------------------------------------
-
-        const latest = await taskRef.get();
-
-        if (
-            !latest.exists ||
-            latest.data().completed === true ||
-            latest.data().reminderSent === true
-        ) {
-
-            if (latest.exists) {
-                await taskRef.update({
-                    reminderStatus: "cancelled",
-                });
-            }
-
-            return;
-        }
-
-        // ------------------------------------------
-        // Send reminder email
-        // ------------------------------------------
-
-        await sendEmail({
-            to: accountEmail,
-
-            title: task.title || "Untitled task",
-
-            subject: task.subject || "",
-
-            dueDate: task.dueDate || "",
-
-            endTime: task.endTime || "",
-        });
-
-        // ------------------------------------------
-        // Update Firestore after success
-        // ------------------------------------------
-
-        await taskRef.update({
-            reminderSent: true,
-            reminderStatus: "sent",
-            reminderSentAt: Timestamp.now(),
-            reminderError: "",
-        });
-
-        console.log(
-            `Email reminder successfully sent: ${taskDoc.id}`
+        await deliverToRecipients(
+            taskRef,
+            snapshot.data(),
+            auth,
+            emailType
         );
-
     } catch (error) {
-
         console.error(
-            `Task reminder error ${taskDoc.id}:`,
-            error
+            `Failed ${emailType} for ${taskDoc.id}:`,
+            error.message
         );
 
-        await taskRef.update({
-            reminderStatus: "failed",
+        const statusField = emailType === "confirmation"
+            ? "creationEmailStatus"
+            : "reminderStatus";
 
-            reminderError: String(
-                error.message || error
-            ).slice(0, 500),
+        const processingField = emailType === "confirmation"
+            ? "creationEmailProcessingAt"
+            : "reminderProcessingAt";
+
+        const errorField = emailType === "confirmation"
+            ? "creationEmailError"
+            : "reminderError";
+
+        await taskRef.update({
+            [statusField]: "failed",
+            [processingField]: null,
+            [errorField]: error.message,
+        }).catch(updateError => {
+            console.error(
+                "Could not update failure status:",
+                updateError.message
+            );
         });
     }
 }
 
 // --------------------------------------------------
-// 5. MAIN FUNCTION
+// BACKWARD-COMPATIBLE REMINDER FUNCTION
+// --------------------------------------------------
+
+async function processTask(taskDoc, db, auth) {
+    return processNotification(
+        taskDoc,
+        db,
+        auth,
+        "reminder"
+    );
+}
+
+// --------------------------------------------------
+// MAIN WORKER
 // --------------------------------------------------
 
 async function main() {
+    console.log("--------------------------------");
+    console.log("StudyMate Email Worker Started");
+    console.log("--------------------------------");
 
-    // Check required environment variables.
+    // Validate SendLiberty configuration.
     const requiredVariables = [
-        "FIREBASE_SERVICE_ACCOUNT",
-        "RESEND_API_KEY",
-        "RESEND_SENDER_EMAIL",
-        "RESEND_SENDER_NAME",
+        "SL_API_KEY",
+        "SL_FROM",
     ];
 
     const missingVariables = requiredVariables.filter(
-        (name) => !process.env[name]
+        variable => !process.env[variable]
     );
 
-    if (missingVariables.length > 0) {
+    if (missingVariables.length) {
         throw new Error(
             `Missing environment variables: ${missingVariables.join(", ")}`
         );
     }
 
-    console.log("--------------------------------");
-    console.log("StudyMate Reminder Worker Started");
-    console.log("--------------------------------");
+    console.log("SendLiberty configuration loaded.");
 
-    const now = Timestamp.now();
+    const { db, auth } = initializeFirebase();
 
-    // Find tasks whose reminder time has arrived.
-    const snapshot = await db
+    // --------------------------------------------------
+    // 1. TASK CREATION CONFIRMATIONS
+    // --------------------------------------------------
+
+    const confirmationSnapshot = await db
         .collection("tasks")
-        .where("reminderAt", "<=", now)
+        .where(
+            "creationEmailStatus",
+            "in",
+            ["pending", "failed"]
+        )
+        .limit(100)
         .get();
 
     console.log(
-        `Found ${snapshot.size} due reminder candidates.`
+        `Found ${confirmationSnapshot.size} task confirmation candidates.`
     );
 
-    // Process tasks sequentially.
-    for (const taskDoc of snapshot.docs) {
-        await processTask(taskDoc);
+    for (const taskDoc of confirmationSnapshot.docs) {
+        await processNotification(
+            taskDoc,
+            db,
+            auth,
+            "confirmation"
+        );
+    }
+
+    // --------------------------------------------------
+    // 2. DEADLINE REMINDERS
+    // --------------------------------------------------
+
+    const reminderSnapshot = await db
+        .collection("tasks")
+        .where(
+            "reminderAt",
+            "<=",
+            Timestamp.now()
+        )
+        .limit(100)
+        .get();
+
+    console.log(
+        `Found ${reminderSnapshot.size} deadline reminder candidates.`
+    );
+
+    for (const taskDoc of reminderSnapshot.docs) {
+        await processNotification(
+            taskDoc,
+            db,
+            auth,
+            "reminder"
+        );
     }
 
     console.log("--------------------------------");
-    console.log("Reminder check completed.");
+    console.log("StudyMate email check completed.");
     console.log("--------------------------------");
 }
 
 // --------------------------------------------------
-// 6. START WORKER
+// EXPORTS
 // --------------------------------------------------
 
-main().catch((error) => {
+module.exports = {
+    main,
+    sendEmail,
+    processTask,
+    processNotification,
+    initializeFirebase,
+};
 
-    console.error(
-        "Reminder worker failed:",
-        error
-    );
+// --------------------------------------------------
+// RUN WORKER
+// --------------------------------------------------
 
-    process.exitCode = 1;
-});
+if (require.main === module) {
+    main().catch(error => {
+        console.error(
+            "StudyMate worker failed:",
+            error
+        );
+
+        process.exitCode = 1;
+    });
+}

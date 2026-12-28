@@ -1,6 +1,3 @@
-// 
-
-
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -15,6 +12,8 @@ import { useTasks } from '../context/TaskContext';
 const blank = {
     title: '',
     subject: '',
+    startDate: '',
+    endDate: '',
     dueDate: '',
     startTime: '',
     endTime: '',
@@ -23,6 +22,28 @@ const blank = {
     description: '',
     completed: false,
     reminderSent: false
+};
+
+// Priority-based reminder offsets in minutes.
+const REMINDER_MINUTES = {
+    High: 60,
+    Medium: 30,
+    Low: 15
+};
+
+const getReminderMinutes = priority =>
+    REMINDER_MINUTES[priority] ?? REMINDER_MINUTES.Medium;
+
+const calculateReminderAt = (endDate, endTime, priority) => {
+    if (!endDate || !endTime) return null;
+
+    const deadline = new Date(`${endDate}T${endTime}:00`);
+
+    if (Number.isNaN(deadline.getTime())) return null;
+
+    return new Date(
+        deadline.getTime() - getReminderMinutes(priority) * 60 * 1000
+    );
 };
 
 const today = () => {
@@ -42,16 +63,18 @@ const prettyDate = value =>
 const dayDiff = date =>
     Math.ceil((new Date(`${date}T23:59:59`) - new Date()) / 86400000);
 
-// Checks overdue status using the actual end time when available.
+const taskStartDate = task => task.startDate || task.dueDate || '';
+const taskEndDate = task => task.endDate || task.dueDate || '';
+
 const isTaskOverdue = task => {
-    if (!task.dueDate || task.completed) return false;
+    const endDate = taskEndDate(task);
+    if (!endDate || task.completed) return false;
 
     if (task.endTime) {
-        return new Date(`${task.dueDate}T${task.endTime}:00`) < new Date();
+        return new Date(`${endDate}T${task.endTime}:00`) < new Date();
     }
 
-    // Backward compatibility for older tasks without a time slot.
-    return task.dueDate < today();
+    return endDate < today();
 };
 
 const formatTime = time => {
@@ -59,6 +82,7 @@ const formatTime = time => {
     const [hours, minutes] = time.split(':');
     const date = new Date();
     date.setHours(Number(hours), Number(minutes), 0, 0);
+
     return date.toLocaleTimeString([], {
         hour: 'numeric',
         minute: '2-digit'
@@ -119,7 +143,7 @@ export default function Dashboard() {
         pending: tasks.filter(t => !t.completed).length,
         completed: tasks.filter(t => t.completed).length,
         upcoming: tasks.filter(
-            t => !t.completed && t.dueDate && !isTaskOverdue(t)
+            t => !t.completed && taskEndDate(t) && !isTaskOverdue(t)
         ).length
     }), [tasks]);
 
@@ -129,22 +153,22 @@ export default function Dashboard() {
         ...overdue.map(t => ({
             id: `o-${t.id}`,
             title: `Overdue: ${t.title}`,
-            detail: `Deadline was ${prettyDate(t.dueDate)}${t.endTime ? ` at ${formatTime(t.endTime)}` : ''}`,
+            detail: `Deadline was ${prettyDate(taskEndDate(t))}${t.endTime ? ` at ${formatTime(t.endTime)}` : ''}`,
             kind: 'danger'
         })),
         ...tasks
             .filter(t =>
                 !t.completed &&
-                t.dueDate &&
+                taskEndDate(t) &&
                 !isTaskOverdue(t) &&
-                dayDiff(t.dueDate) <= 2
+                dayDiff(taskEndDate(t)) <= 2
             )
             .map(t => ({
                 id: `u-${t.id}`,
                 title: `Coming up: ${t.title}`,
-                detail: dayDiff(t.dueDate) === 0
+                detail: dayDiff(taskEndDate(t)) === 0
                     ? `Due today${t.endTime ? ` at ${formatTime(t.endTime)}` : ''}`
-                    : `Due ${prettyDate(t.dueDate)}`,
+                    : `Due ${prettyDate(taskEndDate(t))}`,
                 kind: 'warning'
             }))
     ];
@@ -166,7 +190,7 @@ export default function Dashboard() {
                     text.toLowerCase().includes(search.toLowerCase());
             })
             .sort((a, b) =>
-                (a.dueDate || '9999').localeCompare(b.dueDate || '9999')
+                (taskEndDate(a) || '9999').localeCompare(taskEndDate(b) || '9999')
             );
     }, [tasks, filter, search]);
 
@@ -204,6 +228,9 @@ export default function Dashboard() {
         setForm({
             ...blank,
             ...task,
+            startDate: taskStartDate(task),
+            endDate: taskEndDate(task),
+            dueDate: taskEndDate(task),
             emailTo: task.emailTo || user?.email || ''
         });
         setModal(true);
@@ -217,61 +244,73 @@ export default function Dashboard() {
             return;
         }
 
-        if (form.dueDate && (!form.startTime || !form.endTime)) {
+        const startDate = form.startDate || '';
+        const endDate = form.endDate || '';
+        const priority = REMINDER_MINUTES[form.priority]
+            ? form.priority
+            : 'Medium';
+
+        if ((startDate && !endDate) || (!startDate && endDate)) {
+            flash('Please select both a start date and an end date.');
+            return;
+        }
+
+        if ((form.startTime || form.endTime) && (!startDate || !endDate)) {
+            flash('Please select start and end dates before choosing times.');
+            return;
+        }
+
+        if (startDate && (!form.startTime || !form.endTime)) {
             flash('Please select both start and end times.');
             return;
         }
 
-        if ((form.startTime || form.endTime) && !form.dueDate) {
-            flash('Please select a task date before choosing times.');
-            return;
-        }
+        if (startDate && endDate) {
+            const startDateTime = new Date(`${startDate}T${form.startTime}:00`);
+            const endDateTime = new Date(`${endDate}T${form.endTime}:00`);
 
-        if (
-            form.startTime &&
-            form.endTime &&
-            form.endTime <= form.startTime
-        ) {
-            flash('End time must be later than start time.');
-            return;
-        }
-
-        if (form.dueDate && !form.emailTo.trim()) {
-            flash('Please enter an email address for reminders.');
-            return;
-        }
-
-        if (form.dueDate && form.endTime) {
-            const endDateTime = new Date(
-                `${form.dueDate}T${form.endTime}:00`
-            );
-
-            if (endDateTime <= new Date()) {
-                flash('Please select a future task end time.');
+            if (endDateTime <= startDateTime) {
+                flash('End date and time must be later than start date and time.');
                 return;
             }
+
+            if (endDateTime <= new Date()) {
+                flash('Please select a future task end date and time.');
+                return;
+            }
+        }
+
+        if (endDate && !form.emailTo.trim()) {
+            flash('Please enter an email address for reminders.');
+            return;
         }
 
         try {
             const reminderChanged =
                 !editing ||
-                editing.dueDate !== form.dueDate ||
-                editing.endTime !== form.endTime ||
-                (editing.emailTo || '') !== form.emailTo.trim() ||
+                taskStartDate(editing) !== startDate ||
+                taskEndDate(editing) !== endDate ||
+                (editing.startTime || '') !== (form.startTime || '') ||
+                (editing.endTime || '') !== (form.endTime || '') ||
+                (editing.priority || 'Medium') !== priority ||
+                (editing.emailTo || '').trim().toLowerCase() !==
+                form.emailTo.trim().toLowerCase() ||
                 (editing.completed && !form.completed);
 
-            const reminderAt =
-                form.dueDate && form.endTime
-                    ? new Date(
-                        new Date(`${form.dueDate}T${form.endTime}:00`).getTime()
-                        - 60 * 60 * 1000
-                    )
-                    : null;
+            const reminderAt = calculateReminderAt(
+                endDate,
+                form.endTime,
+                priority
+            );
 
             const payload = {
                 ...form,
                 title: form.title.trim(),
                 subject: form.subject.trim(),
+                priority,
+                startDate,
+                endDate,
+                dueDate: endDate,
                 emailTo: form.emailTo.trim(),
                 reminderAt,
                 reminderSent: reminderChanged
@@ -330,6 +369,8 @@ export default function Dashboard() {
         : counts.pending
             ? `You have ${counts.pending} pending tasks. Try completing a high-priority task first.`
             : 'Everything is clear. Add a new goal to keep your momentum going.';
+
+    const selectedReminderMinutes = getReminderMinutes(form.priority);
 
     return (
         <div className="app-shell">
@@ -637,16 +678,16 @@ export default function Dashboard() {
 
                             <section className="panel calendar-panel">
                                 {tasks
-                                    .filter(t => t.dueDate)
-                                    .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+                                    .filter(t => taskEndDate(t))
+                                    .sort((a, b) => taskEndDate(a).localeCompare(taskEndDate(b)))
                                     .map(t => (
                                         <div className="calendar-row" key={t.id}>
                                             <div className="calendar-date">
                                                 <b>
-                                                    {new Date(`${t.dueDate}T00:00:00`).getDate()}
+                                                    {new Date(`${taskEndDate(t)}T00:00:00`).getDate()}
                                                 </b>
                                                 <span>
-                                                    {new Date(`${t.dueDate}T00:00:00`)
+                                                    {new Date(`${taskEndDate(t)}T00:00:00`)
                                                         .toLocaleDateString(undefined, { month: 'short' })}
                                                 </span>
                                             </div>
@@ -654,7 +695,7 @@ export default function Dashboard() {
                                             <div className="task-info">
                                                 <h4>{t.title}</h4>
                                                 <p>
-                                                    {t.subject || 'General'} · {prettyDate(t.dueDate)}
+                                                    {t.subject || 'General'} · {taskStartDate(t) && taskStartDate(t) !== taskEndDate(t) ? `${prettyDate(taskStartDate(t))} – ${prettyDate(taskEndDate(t))}` : prettyDate(taskEndDate(t))}
                                                     {t.startTime && t.endTime
                                                         ? ` · ${formatTime(t.startTime)} – ${formatTime(t.endTime)}`
                                                         : ''}
@@ -668,9 +709,7 @@ export default function Dashboard() {
                                             <span className={
                                                 t.completed
                                                     ? 'status-done'
-                                                    : isTaskOverdue(t)
-                                                        ? 'status-pending'
-                                                        : 'status-pending'
+                                                    : 'status-pending'
                                             }>
                                                 {t.completed
                                                     ? 'Completed'
@@ -688,7 +727,7 @@ export default function Dashboard() {
                                         </div>
                                     ))}
 
-                                {!tasks.some(t => t.dueDate) && (
+                                {!tasks.some(t => taskEndDate(t)) && (
                                     <Empty
                                         title="No deadlines yet"
                                         text="Tasks with a due date will appear here."
@@ -947,15 +986,40 @@ export default function Dashboard() {
                             </div>
 
                             <div>
-                                <label>Task Date</label>
+                                <label>Start Date</label>
                                 <input
                                     type="date"
-                                    min={today()}
-                                    value={form.dueDate}
+                                    value={form.startDate}
                                     onChange={e =>
-                                        setForm({ ...form, dueDate: e.target.value })
+                                        setForm({
+                                            ...form,
+                                            startDate: e.target.value,
+                                            endDate: form.endDate && form.endDate < e.target.value
+                                                ? e.target.value
+                                                : form.endDate
+                                        })
                                     }
                                 />
+                            </div>
+                        </div>
+
+                        <div className="form-two">
+                            <div>
+                                <label>End Date / Deadline</label>
+                                <input
+                                    type="date"
+                                    min={form.startDate || today()}
+                                    value={form.endDate}
+                                    onChange={e =>
+                                        setForm({ ...form, endDate: e.target.value })
+                                    }
+                                />
+                            </div>
+                            <div className="date-help">
+                                <label>Schedule</label>
+                                <p className="muted small">
+                                    Choose the date your task begins and the date it ends.
+                                </p>
                             </div>
                         </div>
 
@@ -986,18 +1050,13 @@ export default function Dashboard() {
                         <label>Email Reminder Address</label>
                         <input
                             type="email"
-                            required={!!form.dueDate}
+                            required={!!form.endDate}
                             placeholder="Enter email for reminder"
                             value={form.emailTo}
                             onChange={e =>
                                 setForm({ ...form, emailTo: e.target.value })
                             }
                         />
-
-                        <p className="muted small">
-                            An automatic reminder is scheduled for one hour before
-                            the task ends, provided the task is still incomplete.
-                        </p>
 
                         <label>Priority</label>
                         <select
@@ -1010,6 +1069,12 @@ export default function Dashboard() {
                             <option>Medium</option>
                             <option>High</option>
                         </select>
+
+                        <p className="muted small">
+                            {form.endDate && form.endTime
+                                ? `A ${form.priority.toLowerCase()} priority reminder is scheduled ${selectedReminderMinutes} minutes before the task ends, provided the task is still incomplete.`
+                                : `Select an end date and time to schedule your ${selectedReminderMinutes}-minute priority-based reminder.`}
+                        </p>
 
                         <label>Description</label>
                         <textarea
@@ -1141,7 +1206,9 @@ function TaskList({ visible, openEdit, toggle, remove, openNew, tasks }) {
 
                         <span className="due-date">
                             <CalendarDays size={14} />
-                            {prettyDate(t.dueDate)}
+                            {taskStartDate(t) && taskStartDate(t) !== taskEndDate(t)
+                                ? `${prettyDate(taskStartDate(t))} – ${prettyDate(taskEndDate(t))}`
+                                : prettyDate(taskEndDate(t))}
                         </span>
 
                         {t.startTime && t.endTime && (

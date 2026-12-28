@@ -3,3 +3,9 @@ dist
 .env
 .env.local
 .DS_Store
+
+functions/serviceAccountKey.json
+.env
+
+.env
+functions/serviceAccountKey.json
