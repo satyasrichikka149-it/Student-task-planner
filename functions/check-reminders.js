@@ -239,8 +239,6 @@ Best regards,
 StudyMate Team
     `.trim();
 
-    // SendLiberty allows one personal Gmail send per second.
-    // Retry rate-limited requests using Retry-After.
     for (let attempt = 1; attempt <= MAX_EMAIL_RETRIES; attempt++) {
         const response = await fetch(
             "https://sendliberty.com/api/send",
@@ -251,7 +249,7 @@ StudyMate Team
                     "Content-Type": "application/json",
                 },
                 body: JSON.stringify({
-                    from: process.env.SL_FROM,
+                    from: sender,
                     to,
                     subject: emailSubject,
                     html,
@@ -298,8 +296,7 @@ StudyMate Team
         }
 
         throw new Error(
-            `SendLiberty error (${response.status}): ${result.message || responseText
-            }`
+            `SendLiberty error (${response.status}): ${result.message || responseText}`
         );
     }
 
@@ -310,6 +307,7 @@ StudyMate Team
 
 // --------------------------------------------------
 // CLAIM NOTIFICATION TRANSACTIONALLY
+// WITH DIAGNOSTIC LOGGING
 // --------------------------------------------------
 
 async function claimNotification(taskRef, db, emailType) {
@@ -327,42 +325,59 @@ async function claimNotification(taskRef, db, emailType) {
         const snapshot = await transaction.get(taskRef);
 
         if (!snapshot.exists) {
+            console.log(
+                `Claim rejected [${taskRef.id}]: Task does not exist.`
+            );
             return false;
         }
 
         const task = snapshot.data();
 
-        if (
-            emailType === "reminder" &&
-            task.completed === true
-        ) {
+        if (emailType === "reminder" && task.completed === true) {
+            console.log(
+                `Claim rejected [${taskRef.id}]: Task is completed.`
+            );
             return false;
         }
 
-        if (
-            emailType === "reminder" &&
-            task.reminderSent === true
-        ) {
+        if (emailType === "reminder" && task.reminderSent === true) {
+            console.log(
+                `Claim rejected [${taskRef.id}]: reminderSent is already true. Status: ${task.reminderStatus || "not specified"}.`
+            );
             return false;
         }
 
         if (
             emailType === "confirmation" &&
-            !["pending", "failed"].includes(
-                task.creationEmailStatus
-            )
+            !["pending", "failed"].includes(task.creationEmailStatus)
         ) {
+            console.log(
+                `Claim rejected [${taskRef.id}]: Confirmation status is "${task.creationEmailStatus || "missing"}".`
+            );
             return false;
         }
 
         if (emailType === "reminder") {
             if (!task.reminderAt) {
+                console.log(
+                    `Claim rejected [${taskRef.id}]: reminderAt is missing.`
+                );
+                return false;
+            }
+
+            if (typeof task.reminderAt.toDate !== "function") {
+                console.log(
+                    `Claim rejected [${taskRef.id}]: reminderAt is not a Firestore Timestamp.`
+                );
                 return false;
             }
 
             const reminderDate = task.reminderAt.toDate();
 
             if (reminderDate.getTime() > Date.now()) {
+                console.log(
+                    `Claim rejected [${taskRef.id}]: Reminder time is in the future. Scheduled: ${reminderDate.toISOString()}`
+                );
                 return false;
             }
         }
@@ -370,10 +385,25 @@ async function claimNotification(taskRef, db, emailType) {
         const processingAt = task[processingField];
 
         if (processingAt) {
+            if (typeof processingAt.toDate !== "function") {
+                console.log(
+                    `Claim rejected [${taskRef.id}]: Invalid processing lock value.`
+                );
+                return false;
+            }
+
             const processingAge =
                 Date.now() - processingAt.toDate().getTime();
 
             if (processingAge < PROCESSING_LEASE_MS) {
+                const remainingSeconds = Math.ceil(
+                    (PROCESSING_LEASE_MS - processingAge) / 1000
+                );
+
+                console.log(
+                    `Claim rejected [${taskRef.id}]: Processing lock is active. Approximately ${remainingSeconds} seconds remaining.`
+                );
+
                 return false;
             }
         }
@@ -382,6 +412,10 @@ async function claimNotification(taskRef, db, emailType) {
             [processingField]: now,
             [statusField]: "processing",
         });
+
+        console.log(
+            `Claim successful [${taskRef.id}]: ${emailType} notification can proceed.`
+        );
 
         return true;
     });
@@ -444,7 +478,6 @@ async function deliverToRecipients(
         }
     }
 
-    // Recipient email is independent of the owner email.
     const recipientEmail = normalizeEmail(task.emailTo);
 
     if (!ownerEmail && !recipientEmail) {
@@ -453,7 +486,6 @@ async function deliverToRecipients(
         );
     }
 
-    // Get latest task state.
     const latestSnapshot = await taskRef.get();
 
     if (!latestSnapshot.exists) {
@@ -475,7 +507,7 @@ async function deliverToRecipients(
         });
 
         console.log(
-            "Reminder skipped because task is completed or already sent."
+            `Reminder delivery skipped [${taskRef.id}]: Task is completed or reminder is already sent.`
         );
 
         return;
@@ -516,9 +548,7 @@ async function deliverToRecipients(
             });
         }
     } else {
-        // --------------------------------------------------
         // SEND TO OWNER
-        // --------------------------------------------------
 
         if (ownerEmail && !currentOwnerSent) {
             await sendEmail({
@@ -531,9 +561,7 @@ async function deliverToRecipients(
             });
         }
 
-        // --------------------------------------------------
         // SEND TO RECIPIENT
-        // --------------------------------------------------
 
         if (recipientEmail && !currentRecipientSent) {
             await sendEmail({
@@ -602,7 +630,7 @@ async function processNotification(
 
     if (!claimed) {
         console.log(
-            `Skipping ${emailType}: ${taskDoc.id}`
+            `Skipping ${emailType}: ${taskDoc.id} (see claim rejection reason above).`
         );
 
         return;
@@ -612,6 +640,9 @@ async function processNotification(
         const snapshot = await taskRef.get();
 
         if (!snapshot.exists) {
+            console.log(
+                `Task ${taskDoc.id} disappeared after notification claim.`
+            );
             return;
         }
 
@@ -674,7 +705,6 @@ async function main() {
     console.log("StudyMate Email Worker Started");
     console.log("--------------------------------");
 
-    // Validate SendLiberty configuration.
     const requiredVariables = [
         "SL_API_KEY",
         "SL_FROM",
